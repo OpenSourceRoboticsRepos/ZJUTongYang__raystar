@@ -1,0 +1,62 @@
+# Ray* (ICRA 2024), the ROS 1 version of the paper (branch "main", June 2024),
+# checked against an independent enumeration on the authors' map.
+#
+# Build and run (from the root of the repository; no display needed):
+#     docker build -f docker/Dockerfile.ros1 -t raystar:ros1 .
+#     docker run --rm --cpus=2 raystar:ros1
+FROM ros:noetic-ros-base-focal
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+
+RUN printf 'Acquire::Retries "10";\nAcquire::http::Timeout "60";\n' > /etc/apt/apt.conf.d/80-retries \
+    && if grep -rqs snapshots.ros.org /etc/apt/sources.list.d; then \
+        grep -rls snapshots.ros.org /etc/apt/sources.list.d | xargs rm; \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates; \
+        curl -fsSL --retry 10 https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+            -o /usr/share/keyrings/ros.gpg; \
+        echo "deb [signed-by=/usr/share/keyrings/ros.gpg] http://packages.ros.org/ros/ubuntu focal main" \
+            > /etc/apt/sources.list.d/ros.list; \
+    fi
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential git curl xz-utils libgmp-dev libmpfr-dev libboost-all-dev \
+        python3-numpy python3-pil \
+    && rm -rf /var/lib/apt/lists/*
+
+# base_local_planner is included by raystar.h but not declared in its package.xml
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ros-noetic-angles ros-noetic-base-local-planner ros-noetic-costmap-2d ros-noetic-nav-core ros-noetic-nav-msgs \
+        ros-noetic-navfn ros-noetic-pluginlib ros-noetic-tf2-geometry-msgs ros-noetic-tf2-ros \
+        ros-noetic-visualization-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+# CGAL 5.6.1, the version recommended by the README of that branch (headers only). It must be
+# installed in /usr/local: the CMakeLists.txt does not add the CGAL include folder.
+RUN curl -fL --retry 10 -o cgal.tar.xz \
+        https://github.com/CGAL/cgal/releases/download/v5.6.1/CGAL-5.6.1-library.tar.xz \
+    && tar -xJf cgal.tar.xz -C /opt && rm cgal.tar.xz \
+    && cmake -S /opt/CGAL-5.6.1 -B /tmp/cgal -DCMAKE_BUILD_TYPE=Release \
+    && cmake --install /tmp/cgal && rm -rf /tmp/cgal /opt/CGAL-5.6.1
+
+RUN useradd --create-home --uid 1000 demo && mkdir -p /ws/src && chown -R demo:demo /ws
+USER demo
+WORKDIR /ws
+
+COPY --chown=demo:demo docker/fetch_map.sh /ws/fetch_map.sh
+RUN bash /ws/fetch_map.sh /ws/arxiv
+
+RUN git clone --branch main --single-branch https://github.com/ZJUTongYang/raystar.git src/raystar \
+    && git -C src/raystar checkout d54f5cd9525dabf416c94c330ca1d633ff56fa43
+
+ARG BUILD_JOBS=2
+RUN source /opt/ros/noetic/setup.bash \
+    && catkin_make -j"${BUILD_JOBS}" -DCMAKE_BUILD_TYPE=Release
+
+COPY --chown=demo:demo raystar/test/testmap.pgm /ws/testmap.pgm
+COPY --chown=demo:demo docker /ws/docker
+RUN source devel/setup.bash \
+    && cmake -S docker/bench/ros1 -B build_bench -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build_bench -j "${BUILD_JOBS}"
+
+CMD ["bash", "docker/run_demo_ros1.sh"]
